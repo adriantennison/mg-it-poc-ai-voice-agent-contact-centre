@@ -1,0 +1,479 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+
+Description: >
+  AI Voice Agent for UK Contact Centre
+  MG IT Solutions POC — Deepgram STT + Bedrock Claude + ElevenLabs TTS + Twilio
+  Production-ready serverless architecture | ~£85-220/month for 100-500 concurrent calls
+
+Parameters:
+  AgentQueueNumber:
+    Type: String
+    Default: '+441604000000'
+    Description: Phone number for human agent queue (Twilio Dial target)
+
+Globals:
+  Function:
+    Runtime: nodejs20.x
+    Architectures: [arm64]
+    MemorySize: 1024
+    Timeout: 30
+    Environment:
+      Variables:
+        CALL_SESSIONS_TABLE: !Ref CallSessionsTable
+        CUSTOMERS_TABLE: !Ref CustomersTable
+        TRANSCRIPTS_BUCKET: !Ref TranscriptsBucket
+        DEEPGRAM_API_KEY: !Sub '{{resolve:secretsmanager:voice-agent/deepgram:SecretString:api_key}}'
+        ELEVENLABS_API_KEY: !Sub '{{resolve:secretsmanager:voice-agent/elevenlabs:SecretString:api_key}}'
+        ELEVENLABS_VOICE_ID: !Sub '{{resolve:secretsmanager:voice-agent/elevenlabs:SecretString:voice_id}}'
+        TWILIO_ACCOUNT_SID: !Sub '{{resolve:secretsmanager:voice-agent/twilio:SecretString:account_sid}}'
+        TWILIO_AUTH_TOKEN: !Sub '{{resolve:secretsmanager:voice-agent/twilio:SecretString:auth_token}}'
+        BEDROCK_MODEL_ID: anthropic.claude-3-5-sonnet-20241022-v2:0
+        BEDROCK_REGION: eu-west-2
+        LOG_LEVEL: INFO
+        WEBSOCKET_ENDPOINT: !Sub 'wss://${VoiceAgentApi}.execute-api.${AWS::Region}.amazonaws.com/prod'
+        API_ENDPOINT: !Sub 'https://${VoiceAgentApi}.execute-api.${AWS::Region}.amazonaws.com/prod'
+        AGENT_QUEUE_NUMBER: !Ref AgentQueueNumber
+
+Resources:
+
+  # ============================================================
+  # API Gateway — Twilio Webhook Endpoint
+  # ============================================================
+  VoiceAgentApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      StageName: prod
+      Description: AI Voice Agent API — Twilio webhook receiver
+      Cors:
+        AllowMethods: "'POST,GET,OPTIONS'"
+        AllowHeaders: "'Content-Type,Authorization,X-Twilio-Signature'"
+        AllowOrigin: "'*'"
+      Auth:
+        DefaultAuthorizer: NONE
+
+  # ============================================================
+  # Lambda: Inbound Call Handler (Twilio Webhook)
+  # Receives: TwiML webhook from Twilio on inbound call
+  # Returns: TwiML with WebSocket stream instruction
+  # ============================================================
+  InboundCallHandler:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: voice-agent-inbound-call
+      CodeUri: src/inbound-call/
+      Handler: index.handler
+      MemorySize: 512
+      Timeout: 10
+      Description: Handles Twilio inbound call webhook, starts session, returns TwiML
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref CallSessionsTable
+        - Statement:
+            Effect: Allow
+            Action: [bedrock:InvokeModel]
+            Resource: '*'
+      Events:
+        TwilioWebhook:
+          Type: Api
+          Properties:
+            RestApiId: !Ref VoiceAgentApi
+            Path: /call/inbound
+            Method: POST
+
+  # ============================================================
+  # Lambda: STT Processor (Deepgram)
+  # Receives: raw audio chunks from Twilio media stream
+  # Returns: transcript text + confidence score
+  # ============================================================
+  SttProcessor:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: voice-agent-stt-processor
+      CodeUri: src/stt-processor/
+      Handler: index.handler
+      MemorySize: 1024
+      Timeout: 15
+      Description: Deepgram Nova-3 real-time STT with UK English model
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref CallSessionsTable
+      Events:
+        ApiEvent:
+          Type: Api
+          Properties:
+            RestApiId: !Ref VoiceAgentApi
+            Path: /stt/process
+            Method: POST
+
+  # ============================================================
+  # Lambda: Intent Router
+  # Receives: transcript text
+  # Returns: classified intent + extracted entities
+  # ============================================================
+  IntentRouter:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: voice-agent-intent-router
+      CodeUri: src/intent-router/
+      Handler: index.handler
+      MemorySize: 1024
+      Timeout: 10
+      Description: Classifies caller intent — payment_query, balance_check, dispute, transfer
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref CallSessionsTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref CustomersTable
+        - Statement:
+            Effect: Allow
+            Action: [bedrock:InvokeModel]
+            Resource: '*'
+      Events:
+        ApiEvent:
+          Type: Api
+          Properties:
+            RestApiId: !Ref VoiceAgentApi
+            Path: /intent/classify
+            Method: POST
+
+  # ============================================================
+  # Lambda: LLM Orchestrator (Bedrock Claude 3.5 Sonnet)
+  # Receives: intent + customer context + conversation history
+  # Returns: natural language response text
+  # ============================================================
+  LlmOrchestrator:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: voice-agent-llm-orchestrator
+      CodeUri: src/llm-orchestrator/
+      Handler: index.handler
+      MemorySize: 2048
+      Timeout: 30
+      Description: Claude 3.5 Sonnet conversation engine — FCA-compliant responses
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref CallSessionsTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref CustomersTable
+        - Statement:
+            Effect: Allow
+            Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+            Resource: '*'
+      Events:
+        ApiEvent:
+          Type: Api
+          Properties:
+            RestApiId: !Ref VoiceAgentApi
+            Path: /llm/respond
+            Method: POST
+
+  # ============================================================
+  # Lambda: TTS Synthesiser (ElevenLabs)
+  # Receives: response text
+  # Returns: audio bytes (PCM/MP3) for Twilio playback
+  # Target: <300ms synthesis latency
+  # ============================================================
+  TtsSynthesiser:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: voice-agent-tts-synthesiser
+      CodeUri: src/tts-synthesiser/
+      Handler: index.handler
+      MemorySize: 1024
+      Timeout: 15
+      Description: ElevenLabs TTS with UK English voice — <300ms target
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref CallSessionsTable
+      Events:
+        ApiEvent:
+          Type: Api
+          Properties:
+            RestApiId: !Ref VoiceAgentApi
+            Path: /tts/synthesise
+            Method: POST
+
+  # ============================================================
+  # Lambda: Identity Verifier
+  # Receives: caller-provided DOB + postcode + last-4
+  # Returns: verification result (pass/fail/locked)
+  # Compliance: 3 attempts then lock for FCA Consumer Duty
+  # ============================================================
+  IdentityVerifier:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: voice-agent-identity-verifier
+      CodeUri: src/identity-verifier/
+      Handler: index.handler
+      MemorySize: 512
+      Timeout: 10
+      Description: Multi-factor identity verification — DOB, postcode, account digits
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref CallSessionsTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref CustomersTable
+      Events:
+        ApiEvent:
+          Type: Api
+          Properties:
+            RestApiId: !Ref VoiceAgentApi
+            Path: /identity/verify
+            Method: POST
+
+  # ============================================================
+  # Lambda: Human Transfer Handler
+  # Triggers: low sentiment, explicit request, failed intent
+  # Returns: warm transfer with full call context packet
+  # ============================================================
+  HumanTransferHandler:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: voice-agent-human-transfer
+      CodeUri: src/human-transfer/
+      Handler: index.handler
+      MemorySize: 512
+      Timeout: 10
+      Description: Warm transfer to human agent with full context packet
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref CallSessionsTable
+      Events:
+        ApiEvent:
+          Type: Api
+          Properties:
+            RestApiId: !Ref VoiceAgentApi
+            Path: /transfer/human
+            Method: POST
+
+  # ============================================================
+  # Lambda: Call Recorder (GDPR-compliant)
+  # Stores: encrypted transcripts, metadata, sentiment scores
+  # Retention: 90 days (configurable per contract)
+  # ============================================================
+  CallRecorder:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: voice-agent-call-recorder
+      CodeUri: src/call-recorder/
+      Handler: index.handler
+      MemorySize: 512
+      Timeout: 30
+      Description: GDPR-compliant encrypted call storage with 90-day TTL
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref CallSessionsTable
+        - S3CrudPolicy:
+            BucketName: !Ref TranscriptsBucket
+      Events:
+        ApiEvent:
+          Type: Api
+          Properties:
+            RestApiId: !Ref VoiceAgentApi
+            Path: /call/record
+            Method: POST
+
+  # ============================================================
+  # DynamoDB: Call Sessions
+  # TTL: 24 hours (active call data)
+  # GSI: by customer_id for history lookup
+  # ============================================================
+  CallSessionsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: voice-agent-call-sessions
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+      AttributeDefinitions:
+        - AttributeName: call_sid
+          AttributeType: S
+        - AttributeName: customer_id
+          AttributeType: S
+        - AttributeName: started_at
+          AttributeType: S
+      KeySchema:
+        - AttributeName: call_sid
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: customer-calls-index
+          KeySchema:
+            - AttributeName: customer_id
+              KeyType: HASH
+            - AttributeName: started_at
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  # ============================================================
+  # DynamoDB: Customer Data (masked PII)
+  # Note: Only stores masked data — full PII in client CRM
+  # ============================================================
+  CustomersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: voice-agent-customers
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+      AttributeDefinitions:
+        - AttributeName: customer_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: customer_id
+          KeyType: HASH
+
+  # ============================================================
+  # S3: Call Transcripts (GDPR encrypted, 90-day lifecycle)
+  # ============================================================
+  TranscriptsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub 'voice-agent-transcripts-${AWS::AccountId}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: gdpr-90-day-retention
+            Status: Enabled
+            ExpirationInDays: 90
+            NoncurrentVersionExpirationInDays: 7
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  # ============================================================
+  # CloudWatch Dashboard
+  # ============================================================
+  VoiceAgentDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: voice-agent-metrics
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            {
+              "type": "metric",
+              "properties": {
+                "title": "Calls Handled (Autonomous vs Human Transfer)",
+                "metrics": [
+                  ["VoiceAgent", "CallsHandledAutonomously"],
+                  ["VoiceAgent", "HumanTransfers"]
+                ],
+                "period": 3600,
+                "stat": "Sum",
+                "region": "${AWS::Region}"
+              }
+            },
+            {
+              "type": "metric",
+              "properties": {
+                "title": "Round-Trip Latency (ms)",
+                "metrics": [
+                  ["VoiceAgent", "RoundTripLatencyMs", {"stat": "p50"}],
+                  ["VoiceAgent", "RoundTripLatencyMs", {"stat": "p95"}],
+                  ["VoiceAgent", "RoundTripLatencyMs", {"stat": "p99"}]
+                ],
+                "period": 300,
+                "region": "${AWS::Region}"
+              }
+            },
+            {
+              "type": "metric",
+              "properties": {
+                "title": "Intent Classification Accuracy",
+                "metrics": [
+                  ["VoiceAgent", "IntentCorrect"],
+                  ["VoiceAgent", "IntentFailed"]
+                ],
+                "period": 3600,
+                "stat": "Sum",
+                "region": "${AWS::Region}"
+              }
+            },
+            {
+              "type": "metric",
+              "properties": {
+                "title": "Sentiment Score Distribution",
+                "metrics": [
+                  ["VoiceAgent", "SentimentPositive"],
+                  ["VoiceAgent", "SentimentNeutral"],
+                  ["VoiceAgent", "SentimentNegative"]
+                ],
+                "period": 3600,
+                "stat": "Sum",
+                "region": "${AWS::Region}"
+              }
+            }
+          ]
+        }
+
+  # ============================================================
+  # SNS: Alerts (low sentiment spikes, latency breaches)
+  # ============================================================
+  AlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: voice-agent-alerts
+      Subscription:
+        - Protocol: email
+          Endpoint: hello@mgitsolutions.uk
+
+  HighLatencyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: voice-agent-high-latency
+      AlarmDescription: Round-trip latency exceeded 800ms threshold
+      MetricName: RoundTripLatencyMs
+      Namespace: VoiceAgent
+      Statistic: p95
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 800
+      ComparisonOperator: GreaterThanThreshold
+      AlarmActions: [!Ref AlertsTopic]
+
+  HighTransferRateAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: voice-agent-high-transfer-rate
+      AlarmDescription: Human transfer rate exceeded 40% — investigate intent accuracy
+      MetricName: HumanTransferRate
+      Namespace: VoiceAgent
+      Statistic: Average
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: 40
+      ComparisonOperator: GreaterThanThreshold
+      AlarmActions: [!Ref AlertsTopic]
+
+Outputs:
+  ApiEndpoint:
+    Description: Twilio webhook URL (configure in Twilio console)
+    Value: !Sub 'https://${VoiceAgentApi}.execute-api.${AWS::Region}.amazonaws.com/prod/call/inbound'
+
+  CallSessionsTable:
+    Description: DynamoDB call sessions table name
+    Value: !Ref CallSessionsTable
+
+  TranscriptsBucket:
+    Description: S3 bucket for encrypted call transcripts
+    Value: !Ref TranscriptsBucket
+
+  Dashboard:
+    Description: CloudWatch monitoring dashboard
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=voice-agent-metrics'
